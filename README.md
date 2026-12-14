@@ -1,6 +1,8 @@
 # Multi-Timeframe Regime & Liquidity Scoring Engine (Pine Script v5)
 
-A modular quantitative indicator built in **Pine Script v5** for TradingView that combines multi-timeframe regime classification, ATR-normalized liquidity sweep detection, volatility recompression filtering, and a composite additive scoring model.
+A modular quantitative indicator built in **Pine Script v5** for TradingView, inspired by the multi-timeframe structural framework of **GGShot**. It combines regime classification, ATR-normalized liquidity sweep detection, volatility recompression filtering, and a composite additive scoring model.
+
+Primarily calibrated for **Bitcoin (`BTCUSDT`)** on higher timeframes (**> 4H**, ideally **8H** with Daily context), the model also generalizes effectively to macro-driven assets exhibiting comparable liquidity-sweep and trend-persistence dynamics, such as **Gold (`XAUUSD`)**.
 
 ![Signal Overview](assets/chart_overview.png)
 
@@ -25,7 +27,35 @@ Rather than relying on single-indicator crossovers, the engine evaluates market 
 
 4. **Asymmetric Composite Scoring & State-Machine Output**
    * Aggregates weighted structural, volatility, and momentum features into discrete `longScore` and `shortScore` metrics.
-   * Applies an asymmetric threshold penalty (`shortExtraStrict = +1`) on short setups to account for positive drift and upside squeeze asymmetry in crypto assets.
+   * Applies an asymmetric threshold penalty (`shortExtraStrict = +1`) on short setups to account for positive drift and upside squeeze asymmetry in macro/crypto trend assets.
    * Emits deduplicated three-tier signals (`WATCH` → `EARLY` → `CONFIRMED`) paired with ATR-bounded stop-loss caps (`maxStopPct`) and `1x / 2x / 3x ATR` profit targets.
 
 ---
+
+## 2. Repository Structure
+
+    pine-script-quant-indicators/
+    ├── indicators/
+    │   └── mtf_regime_liquidity_scorer.pine   # Main Pine Script v5 source code
+    ├── assets/
+    │   └── chart_overview.png                 # Example chart output on BTC/USDT (8H)
+    └── README.md
+
+---
+
+## 3. Target Markets & Usage (TradingView)
+
+* **Primary Calibration:** `BTCUSDT` on **8H / 12H** timeframes (with `Daily Context TF = D`).
+* **Secondary Compatible Assets:** `XAUUSD` (Gold) and high-liquidity macro/crypto pairs with similar volatility clustering and stop-hunt mechanics.
+
+**Installation:**
+1. Open **TradingView** and navigate to the **Pine Editor** tab at the bottom of the screen.
+2. Paste the contents of `indicators/mtf_regime_liquidity_scorer.pine` and click **Add to chart**.
+3. Configure native webhook or push notifications via TradingView's **Alert** panel using the built-in `alertcondition` triggers (`WATCH`, `EARLY`, `CONFIRMED`).
+
+---
+
+## 4. Acknowledgments & Disclaimer
+
+* **Inspiration:** Conceptual regime and multi-timeframe trigger structure inspired by **GGShot**.
+* **Disclaimer:** This repository is published for quantitative research and educational purposes only and does not constitute financial or investment advice.
