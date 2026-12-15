@@ -1,0 +1,546 @@
+//@version=5
+strategy("MB SHOT v1.1 - Strategy & Signal Statistics", shorttitle="MB SHOT v1.1 STRAT", overlay=true, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.05, pyramiding=0, calc_on_every_tick=false)
+
+// MB SHOT v1.1 - STRATEGY VERSION
+// Companion of mb_shot_v1_1.pine. The signal logic (sections 2-8) is copied verbatim
+// from the indicator, so the statistics below describe exactly what it draws.
+//
+// What it adds
+//   A. A statistics table: for every tier (WATCH / EARLY / CONFIRMED) and side, how
+//      often TP1 / TP2 / TP3 were reached before the stop, and the expectancy in R.
+//      Measured on independent virtual trades (section 10). The BASELINE rows are
+//      virtual trades opened on a regular grid of bars with the same stop and targets:
+//      a tier is only worth something if it beats its baseline.
+//   B. Real strategy orders for the Strategy Tester (section 12): one position at a
+//      time, risk-based sizing, one exit at the chosen TP.
+//
+// Read the numbers with care: small samples, overlapping signals, in-sample thresholds.
+// The 95% interval next to the TP1 rate shows how little N = 30 really tells you.
+// Commission is set in the declaration above (0.05% per side, editable in Properties);
+// keep "Round-trip cost %" below consistent with it (2 x 0.05 = 0.10).
+
+//==============================================================================
+// 1. INPUTS
+//==============================================================================
+groupTf = "Timeframes"
+dailyTf = input.timeframe("D", "Daily Context TF", group=groupTf)
+
+groupTrend  = "Structure / Trend"
+emaFastLen  = input.int(21, "EMA Fast", minval=1, group=groupTrend)
+emaSlowLen  = input.int(55, "EMA Slow", minval=1, group=groupTrend)
+dailyEmaLen = input.int(50, "Daily EMA Context", minval=1, group=groupTrend)
+swingLen    = input.int(5,  "Swing Lookback Length", minval=2, group=groupTrend)
+rangeLen    = input.int(20, "Range Lookback Length", minval=2, group=groupTrend)
+
+groupVol          = "Volatility / Risk"
+atrLen            = input.int(14,    "ATR Length", minval=1, group=groupVol)
+lateMoveATR       = input.float(2.0, "Late Move ATR (WATCH / EARLY)", step=0.1, group=groupVol)
+confirmLateATR    = input.float(3.0, "Late Move ATR (CONFIRMED)", step=0.1, group=groupVol)
+extremeBufferATR  = input.float(0.8, "Extreme Proximity Buffer (ATR)", step=0.1, group=groupVol)
+grabMinWickATR    = input.float(0.5, "Min Liquidity Sweep Wick (ATR)", step=0.1, group=groupVol)
+maxStopPct        = input.float(5.0, "Max Logical Stop %", minval=0.5, step=0.5, group=groupVol) / 100.0
+breakoutBufferATR = input.float(0.2, "Confirmed Breakout Buffer (ATR)", step=0.05, group=groupVol)
+stopOnClose       = input.bool(true, "Stop Triggers On Close (off = wick)", group=groupVol)
+
+groupRegime  = "Regime / No-Trade Filter"
+flatLookback = input.int(20,      "Flat Regime Lookback", minval=2, group=groupRegime)
+flatRangePct = input.float(0.025, "Flat Range % Threshold", step=0.001, group=groupRegime)
+midBandPct   = input.float(0.25,  "Middle Range No-Trade Zone %", step=0.05, group=groupRegime)
+
+groupScore         = "Scoring"
+watchThreshold     = input.int(3, "WATCH Min Score", minval=1, maxval=10, group=groupScore)
+earlyThreshold     = input.int(5, "EARLY Min Score", minval=1, maxval=10, group=groupScore)
+confirmedThreshold = input.int(5, "CONFIRMED Min Setup Score", minval=1, maxval=10, group=groupScore)
+confirmWindow      = input.int(6, "CONFIRMED Window (bars after setup)", minval=1, maxval=30, group=groupScore)
+shortExtraStrict   = input.int(1, "Short Extra Strictness", minval=0, maxval=3, group=groupScore)
+
+groupStats   = "Statistics (virtual trades)"
+costPct      = input.float(0.10, "Round-trip cost % (statistics only)", minval=0.0, step=0.01, group=groupStats)
+showTable    = input.bool(true, "Show statistics table", group=groupStats)
+showBaseline = input.bool(true, "Baseline: virtual trades on a regular grid of bars", group=groupStats)
+baselineStep = input.int(4, "Baseline grid: one trade every N bars", minval=1, maxval=50, group=groupStats)
+tablePosStr  = input.string("top_right", "Table position", options=["top_right", "top_left", "bottom_right", "bottom_left"], group=groupStats)
+
+groupOrders    = "Strategy Orders (Strategy Tester)"
+tradeWatch     = input.bool(false, "Trade WATCH signals", group=groupOrders)
+tradeEarly     = input.bool(true,  "Trade EARLY signals", group=groupOrders)
+tradeConfirmed = input.bool(true,  "Trade CONFIRMED signals", group=groupOrders)
+allowLongs     = input.bool(true,  "Allow longs", group=groupOrders)
+allowShorts    = input.bool(true,  "Allow shorts", group=groupOrders)
+exitTarget     = input.int(3, "Exit the whole position at TP (1 / 2 / 3)", options=[1, 2, 3], group=groupOrders)
+riskPerTrade   = input.float(1.0, "Risk per trade (% of equity)", minval=0.1, maxval=10.0, step=0.1, group=groupOrders)
+maxNotional    = input.float(1.0, "Max position size (x equity)", minval=0.1, maxval=10.0, step=0.1, group=groupOrders)
+
+tablePos = tablePosStr == "top_right" ? position.top_right : tablePosStr == "top_left" ? position.top_left : tablePosStr == "bottom_right" ? position.bottom_right : position.bottom_left
+
+//==============================================================================
+// 2. VOLATILITY & MULTI-TIMEFRAME CONTEXT
+//==============================================================================
+atr = ta.atr(atrLen)
+
+emaFast    = ta.ema(close, emaFastLen)
+emaSlow    = ta.ema(close, emaSlowLen)
+trendSlope = emaFast - emaFast[1]
+
+// Daily context: only CLOSED daily bars ([1] + lookahead_on) -> no repainting.
+// Slope compares daily EMA with the previous DAILY value, not the previous 8H bar.
+f_dailyCtx() =>
+    e = ta.ema(close, dailyEmaLen)
+    [close[1], e[1], e[2]]
+
+[dailyClose, dailyEMA, dailyEMAPrev] = request.security(syminfo.tickerid, dailyTf, f_dailyCtx(), lookahead=barmerge.lookahead_on)
+
+dailySlopeUp   = dailyEMA > dailyEMAPrev
+dailySlopeDown = dailyEMA < dailyEMAPrev
+dailyBull      = dailyClose > dailyEMA and dailySlopeUp
+dailyBear      = dailyClose < dailyEMA and dailySlopeDown
+dailyNeutral   = not dailyBull and not dailyBear
+
+// Swing levels and range metrics
+lastSwingHigh = ta.highest(high, swingLen)[1]
+lastSwingLow  = ta.lowest(low, swingLen)[1]
+
+rangeHigh     = ta.highest(high, rangeLen)
+rangeLow      = ta.lowest(low, rangeLen)
+rangeWidthPct = (rangeHigh - rangeLow) / close
+rangeMid      = (rangeHigh + rangeLow) / 2.0
+
+recentHigh = ta.highest(high, flatLookback)
+recentLow  = ta.lowest(low, flatLookback)
+
+tooCloseToTop    = (recentHigh - close) <= atr * extremeBufferATR
+tooCloseToBottom = (close - recentLow)  <= atr * extremeBufferATR
+
+//==============================================================================
+// 3. REGIME CLASSIFICATION & NO-TRADE FILTER
+//==============================================================================
+ctxBull8H    = close > emaSlow and emaFast > emaSlow and trendSlope > 0
+ctxBear8H    = close < emaSlow and emaFast < emaSlow and trendSlope < 0
+ctxRange8H   = rangeWidthPct <= flatRangePct
+ctxNeutral8H = not ctxBull8H and not ctxBear8H and not ctxRange8H
+
+midBandHigh   = rangeMid + (rangeHigh - rangeLow) * midBandPct * 0.5
+midBandLow    = rangeMid - (rangeHigh - rangeLow) * midBandPct * 0.5
+inMiddleRange = close <= midBandHigh and close >= midBandLow
+noTradeZone   = ctxRange8H and inMiddleRange
+
+//==============================================================================
+// 4. LIQUIDITY EVENTS (GRABS, RECLAIMS, RETESTS)
+//==============================================================================
+lowerWick = math.min(open, close) - low
+upperWick = high - math.max(open, close)
+
+// Single-bar sweep: wick pierces swing liquidity, close back inside
+bullGrab = low < lastSwingLow   and lowerWick >= atr * grabMinWickATR and close > lastSwingLow
+bearGrab = high > lastSwingHigh and upperWick >= atr * grabMinWickATR and close < lastSwingHigh
+
+// Two-bar fakeout: previous bar CLOSED beyond the level, this bar closes back
+bullReclaim = close[1] < lastSwingLow[1]  and close > lastSwingLow[1]
+bearReject  = close[1] > lastSwingHigh[1] and close < lastSwingHigh[1]
+
+supportRetestHold    = low <= emaFast  and close > emaFast and close > open
+resistanceRetestHold = high >= emaFast and close < emaFast and close < open
+
+//==============================================================================
+// 5. LATE-ENTRY (FOMO) FILTER & RECOMPRESSION
+//==============================================================================
+moveFromLowATR  = (close - recentLow) / atr
+moveFromHighATR = (recentHigh - close) / atr
+
+recompression = rangeWidthPct < flatRangePct * 1.5
+
+lateLong      = moveFromLowATR  > lateMoveATR and not ctxRange8H
+lateShort     = moveFromHighATR > lateMoveATR and not ctxRange8H
+lateLongOk    = not lateLong  or recompression
+lateShortOk   = not lateShort or recompression
+
+lateLongConf    = moveFromLowATR  > confirmLateATR and not ctxRange8H
+lateShortConf   = moveFromHighATR > confirmLateATR and not ctxRange8H
+lateLongConfOk  = not lateLongConf  or recompression
+lateShortConfOk = not lateShortConf or recompression
+
+//==============================================================================
+// 6. SETUPS
+//==============================================================================
+bullEvent = bullGrab or bullReclaim
+bearEvent = bearGrab or bearReject
+
+longBase1 = ctxBull8H    and (supportRetestHold or bullEvent)
+longBase2 = ctxNeutral8H and bullEvent
+longBase3 = ctxRange8H   and bullEvent
+longSetup = not noTradeZone and not tooCloseToTop and (longBase1 or longBase2 or longBase3)
+
+shortBase1 = ctxBear8H    and (resistanceRetestHold or bearEvent)
+shortBase2 = ctxNeutral8H and bearEvent
+shortBase3 = ctxRange8H   and bearEvent
+shortSetup = not noTradeZone and not tooCloseToBottom and (shortBase1 or shortBase2 or shortBase3)
+
+bullMomentumTurn = close > close[1] and close > open
+bearMomentumTurn = close < close[1] and close < open
+
+longWatchRaw  = longSetup  and lateLongOk
+shortWatchRaw = shortSetup and lateShortOk
+longEarlyRaw  = longWatchRaw  and bullMomentumTurn
+shortEarlyRaw = shortWatchRaw and bearMomentumTurn
+
+//==============================================================================
+// 7. SCORE (filters already enforced above are NOT re-scored)
+//==============================================================================
+dailyLongWeight  = dailyBull ? 1 : dailyNeutral ? 0 : -1
+dailyShortWeight = dailyBear ? 1 : dailyNeutral ? 0 : -1
+
+bullBreakConfirm = close > (lastSwingHigh + atr * breakoutBufferATR)
+bearBreakConfirm = close < (lastSwingLow  - atr * breakoutBufferATR)
+
+longScore = 0
+longScore += ctxBull8H ? 2 : ctxNeutral8H ? 1 : 0
+longScore += dailyLongWeight
+longScore += bullGrab ? 2 : 0
+longScore += bullReclaim ? 1 : 0
+longScore += supportRetestHold ? 1 : 0
+longScore += recompression ? 1 : 0
+longScore += bullMomentumTurn ? 1 : 0
+longScore += bullBreakConfirm ? 1 : 0
+
+shortScore = 0
+shortScore += ctxBear8H ? 2 : ctxNeutral8H ? 1 : 0
+shortScore += dailyShortWeight
+shortScore += bearGrab ? 2 : 0
+shortScore += bearReject ? 1 : 0
+shortScore += resistanceRetestHold ? 1 : 0
+shortScore += recompression ? 1 : 0
+shortScore += bearMomentumTurn ? 1 : 0
+shortScore += bearBreakConfirm ? 1 : 0
+
+//==============================================================================
+// 8. WATCH / EARLY / CONFIRMED STATE MACHINE
+//==============================================================================
+watchLong  = longWatchRaw  and longScore  >= watchThreshold
+watchShort = shortWatchRaw and shortScore >= watchThreshold + shortExtraStrict
+earlyLong  = longEarlyRaw  and longScore  >= earlyThreshold
+earlyShort = shortEarlyRaw and shortScore >= earlyThreshold + shortExtraStrict
+
+// Remember the latest scored setup; it arms CONFIRMED for confirmWindow bars
+var int longSetupBar    = na
+var int longSetupScore  = na
+var int shortSetupBar   = na
+var int shortSetupScore = na
+
+longExpired  = not na(longSetupBar)  and bar_index - longSetupBar  > confirmWindow
+shortExpired = not na(shortSetupBar) and bar_index - shortSetupBar > confirmWindow
+if longExpired
+    longSetupBar   := na
+    longSetupScore := na
+if shortExpired
+    shortSetupBar   := na
+    shortSetupScore := na
+
+if watchLong or earlyLong
+    longSetupScore := na(longSetupScore) ? longScore : math.max(longSetupScore, longScore)
+    longSetupBar   := bar_index
+if watchShort or earlyShort
+    shortSetupScore := na(shortSetupScore) ? shortScore : math.max(shortSetupScore, shortScore)
+    shortSetupBar   := bar_index
+
+// CONFIRMED = armed setup + breakout. Not blocked by "too close to extreme"
+// (a breakout is near the extreme by definition), but still FOMO-filtered.
+longBreakout  = bullBreakConfirm and bullMomentumTurn and close > emaFast and not ctxBear8H and not noTradeZone and lateLongConfOk
+shortBreakout = bearBreakConfirm and bearMomentumTurn and close < emaFast and not ctxBull8H and not noTradeZone and lateShortConfOk
+
+longArmed  = not na(longSetupBar)  and longSetupScore  >= confirmedThreshold
+shortArmed = not na(shortSetupBar) and shortSetupScore >= confirmedThreshold + shortExtraStrict
+
+confirmedLong  = longArmed  and longBreakout
+confirmedShort = shortArmed and shortBreakout
+
+int longConfScore  = confirmedLong  ? longSetupScore  : na
+int shortConfScore = confirmedShort ? shortSetupScore : na
+
+// One CONFIRMED per setup
+if confirmedLong
+    longSetupBar   := na
+    longSetupScore := na
+if confirmedShort
+    shortSetupBar   := na
+    shortSetupScore := na
+
+watchLongSignal  = watchLong  and not watchLong[1]  and not earlyLong  and not confirmedLong
+watchShortSignal = watchShort and not watchShort[1] and not earlyShort and not confirmedShort
+earlyLongSignal  = earlyLong  and not earlyLong[1]  and not confirmedLong
+earlyShortSignal = earlyShort and not earlyShort[1] and not confirmedShort
+confirmedLongSignal  = confirmedLong
+confirmedShortSignal = confirmedShort
+
+//==============================================================================
+// 9. STOP CANDIDATES (same rules as the indicator)
+//==============================================================================
+calcLongStop() =>
+    baseStop = math.min(lastSwingLow, emaFast)
+    riskPct  = (close - baseStop) / close
+    riskPct > 0 and riskPct <= maxStopPct ? baseStop : na
+
+calcShortStop() =>
+    baseStop = math.max(lastSwingHigh, emaFast)
+    riskPct  = (baseStop - close) / close
+    riskPct > 0 and riskPct <= maxStopPct ? baseStop : na
+
+longStopCandidate  = calcLongStop()
+shortStopCandidate = calcShortStop()
+
+//==============================================================================
+// 10. VIRTUAL TRADE ENGINE (signal statistics)
+//==============================================================================
+// Each signal opens an independent virtual trade at that bar's close, with the
+// indicator's stop and its 1 / 2 / 3 ATR targets. A trade is tracked from the NEXT bar
+// until it reaches the stop or TP3. A signal whose stop is wider than the cap is counted
+// as "Wide" and not traded, exactly as in the indicator.
+//
+// OHLC bars carry no intrabar order, so a convention is needed when one bar touches both
+// a target and the stop:
+//   - Stop on close: targets touched during the bar count first, then the close is
+//     compared with the stop. The exit price is the close (it can be worse than -1R).
+//   - Stop on wick: the stop wins the tie against targets touched in the same bar
+//     (pessimistic). A gap through the stop fills at the open.
+// E[R] assumes the whole position exits at the given target, net of the round-trip cost.
+// R = |entry - stop|. "Open" trades are not resolved yet and are excluded from the rates.
+//
+// Buckets = tier * 2 + (long ? 0 : 1). Tiers: 0 WATCH, 1 EARLY, 2 CONFIRMED, 3 BASELINE.
+NB = 8
+
+var tBucket = array.new_int(0)
+var tSide   = array.new_int(0)
+var tHits   = array.new_int(0)
+var tEntry  = array.new_float(0)
+var tStop   = array.new_float(0)
+var tAtr    = array.new_float(0)
+
+var sNum  = array.new_int(NB, 0)
+var sTp1  = array.new_int(NB, 0)
+var sTp2  = array.new_int(NB, 0)
+var sTp3  = array.new_int(NB, 0)
+var sStop = array.new_int(NB, 0)
+var sWide = array.new_int(NB, 0)
+var sR1   = array.new_float(NB, 0.0)
+var sR2   = array.new_float(NB, 0.0)
+var sR3   = array.new_float(NB, 0.0)
+
+f_addTrade(tier, isLong, stopCand) =>
+    bk = tier * 2 + (isLong ? 0 : 1)
+    if not na(atr)
+        if na(stopCand)
+            array.set(sWide, bk, array.get(sWide, bk) + 1)
+        else
+            array.push(tBucket, bk)
+            array.push(tSide, isLong ? 1 : -1)
+            array.push(tHits, 0)
+            array.push(tEntry, close)
+            array.push(tStop, stopCand)
+            array.push(tAtr, atr)
+    true
+
+// Step 1: advance the trades opened on earlier bars (newest first so removal is safe)
+nOpen = array.size(tBucket)
+if nOpen > 0
+    for i = nOpen - 1 to 0
+        sd   = array.get(tSide, i)
+        ent  = array.get(tEntry, i)
+        stp  = array.get(tStop, i)
+        atrV = array.get(tAtr, i)
+        hits = array.get(tHits, i)
+
+        newHits = 0
+        stopHit = false
+        stopPx  = close
+        if sd == 1
+            newHits := high >= ent + 3.0 * atrV ? 3 : high >= ent + 2.0 * atrV ? 2 : high >= ent + atrV ? 1 : 0
+            stopHit := stopOnClose ? close < stp : low <= stp
+            stopPx  := stopOnClose ? close : math.min(open, stp)
+        else
+            newHits := low <= ent - 3.0 * atrV ? 3 : low <= ent - 2.0 * atrV ? 2 : low <= ent - atrV ? 1 : 0
+            stopHit := stopOnClose ? close > stp : high >= stp
+            stopPx  := stopOnClose ? close : math.max(open, stp)
+
+        resolved = false
+        if stopOnClose
+            hits := newHits > hits ? newHits : hits
+            resolved := hits >= 3 or stopHit
+        else
+            if stopHit
+                resolved := true
+            else
+                hits := newHits > hits ? newHits : hits
+                resolved := hits >= 3
+
+        if resolved
+            bk    = array.get(tBucket, i)
+            risk  = math.abs(ent - stp)
+            costR = costPct / 100.0 * ent / risk
+            rStop = sd * (stopPx - ent) / risk - costR
+            r1    = hits >= 1 ? atrV / risk - costR       : rStop
+            r2    = hits >= 2 ? 2.0 * atrV / risk - costR : rStop
+            r3    = hits >= 3 ? 3.0 * atrV / risk - costR : rStop
+
+            array.set(sNum, bk, array.get(sNum, bk) + 1)
+            if hits >= 1
+                array.set(sTp1, bk, array.get(sTp1, bk) + 1)
+            if hits >= 2
+                array.set(sTp2, bk, array.get(sTp2, bk) + 1)
+            if hits >= 3
+                array.set(sTp3, bk, array.get(sTp3, bk) + 1)
+            else
+                array.set(sStop, bk, array.get(sStop, bk) + 1)
+            array.set(sR1, bk, array.get(sR1, bk) + r1)
+            array.set(sR2, bk, array.get(sR2, bk) + r2)
+            array.set(sR3, bk, array.get(sR3, bk) + r3)
+
+            array.remove(tBucket, i)
+            array.remove(tSide, i)
+            array.remove(tHits, i)
+            array.remove(tEntry, i)
+            array.remove(tStop, i)
+            array.remove(tAtr, i)
+        else
+            array.set(tHits, i, hits)
+
+// Step 2: open the trades signalled on this bar (tracked from the next bar on)
+if watchLongSignal
+    f_addTrade(0, true, longStopCandidate)
+if watchShortSignal
+    f_addTrade(0, false, shortStopCandidate)
+if earlyLongSignal
+    f_addTrade(1, true, longStopCandidate)
+if earlyShortSignal
+    f_addTrade(1, false, shortStopCandidate)
+if confirmedLongSignal
+    f_addTrade(2, true, longStopCandidate)
+if confirmedShortSignal
+    f_addTrade(2, false, shortStopCandidate)
+if showBaseline and bar_index % baselineStep == 0
+    f_addTrade(3, true, longStopCandidate)
+    f_addTrade(3, false, shortStopCandidate)
+
+//==============================================================================
+// 11. STATISTICS TABLE
+//==============================================================================
+f_si(arr, b1, b2) =>
+    j2 = b2 >= 0 ? b2 : 0
+    array.get(arr, b1) + (b2 >= 0 ? array.get(arr, j2) : 0)
+
+f_sf(arr, b1, b2) =>
+    j2 = b2 >= 0 ? b2 : 0
+    array.get(arr, b1) + (b2 >= 0 ? array.get(arr, j2) : 0.0)
+
+// Wilson 95% interval for a proportion p observed on n trades
+f_wLo(p, n) =>
+    nn = n > 0 ? n : 1
+    z2 = 3.8416
+    (p + z2 / (2.0 * nn) - 1.96 * math.sqrt(p * (1.0 - p) / nn + z2 / (4.0 * nn * nn))) / (1.0 + z2 / nn)
+
+f_wHi(p, n) =>
+    nn = n > 0 ? n : 1
+    z2 = 3.8416
+    (p + z2 / (2.0 * nn) + 1.96 * math.sqrt(p * (1.0 - p) / nn + z2 / (4.0 * nn * nn))) / (1.0 + z2 / nn)
+
+var table tbl = table.new(tablePos, 11, 13, bgcolor=color.new(color.black, 15), border_width=1, border_color=color.new(color.gray, 70))
+
+if showTable and barstate.islast
+    hdr = array.from("Signal (virtual)", "N", "Open", "Wide", "TP1 [95% CI]", "TP2", "TP3", "Stop", "E[R] TP1", "E[R] TP2", "E[R] TP3")
+    for c = 0 to 10
+        table.cell(tbl, c, 0, array.get(hdr, c), text_color=color.white, text_size=size.small, bgcolor=color.new(color.gray, 35))
+
+    rowLbl = array.from("WATCH L", "WATCH S", "WATCH all", "EARLY L", "EARLY S", "EARLY all", "CONFIRMED L", "CONFIRMED S", "CONFIRMED all", "BASELINE L", "BASELINE S", "BASELINE all")
+    rowB1  = array.from(0, 1, 0, 2, 3, 2, 4, 5, 4, 6, 7, 6)
+    rowB2  = array.from(-1, -1, 1, -1, -1, 3, -1, -1, 5, -1, -1, 7)
+    lastRow = showBaseline ? 11 : 8
+
+    openCnt = array.new_int(NB, 0)
+    nO = array.size(tBucket)
+    if nO > 0
+        for j = 0 to nO - 1
+            bj = array.get(tBucket, j)
+            array.set(openCnt, bj, array.get(openCnt, bj) + 1)
+
+    for r = 0 to 11
+        if r <= lastRow
+            b1 = array.get(rowB1, r)
+            b2 = array.get(rowB2, r)
+            cnt = f_si(sNum, b1, b2)
+            opn = f_si(openCnt, b1, b2)
+            wid = f_si(sWide, b1, b2)
+            k1  = f_si(sTp1, b1, b2)
+            k2  = f_si(sTp2, b1, b2)
+            k3  = f_si(sTp3, b1, b2)
+            ks  = f_si(sStop, b1, b2)
+            nn  = cnt > 0 ? cnt : 1
+            has = cnt > 0
+            p1  = k1 / nn
+            e1  = f_sf(sR1, b1, b2) / nn
+            e2  = f_sf(sR2, b1, b2) / nn
+            e3  = f_sf(sR3, b1, b2) / nn
+            rowBg = b2 >= 0 ? color.new(color.gray, 75) : color.new(color.black, 100)
+
+            tp1Txt = has ? str.tostring(p1 * 100.0, "0") + "% [" + str.tostring(f_wLo(p1, cnt) * 100.0, "0") + "-" + str.tostring(f_wHi(p1, cnt) * 100.0, "0") + "]" : "-"
+            tp2Txt = has ? str.tostring(k2 / nn * 100.0, "0") + "%" : "-"
+            tp3Txt = has ? str.tostring(k3 / nn * 100.0, "0") + "%" : "-"
+            stpTxt = has ? str.tostring(ks / nn * 100.0, "0") + "%" : "-"
+
+            table.cell(tbl, 0,  r + 1, array.get(rowLbl, r), text_color=color.white, text_size=size.small, bgcolor=rowBg)
+            table.cell(tbl, 1,  r + 1, str.tostring(cnt), text_color=color.white, text_size=size.small, bgcolor=rowBg)
+            table.cell(tbl, 2,  r + 1, str.tostring(opn), text_color=color.gray,  text_size=size.small, bgcolor=rowBg)
+            table.cell(tbl, 3,  r + 1, str.tostring(wid), text_color=color.gray,  text_size=size.small, bgcolor=rowBg)
+            table.cell(tbl, 4,  r + 1, tp1Txt, text_color=color.white, text_size=size.small, bgcolor=rowBg)
+            table.cell(tbl, 5,  r + 1, tp2Txt, text_color=color.white, text_size=size.small, bgcolor=rowBg)
+            table.cell(tbl, 6,  r + 1, tp3Txt, text_color=color.white, text_size=size.small, bgcolor=rowBg)
+            table.cell(tbl, 7,  r + 1, stpTxt, text_color=color.white, text_size=size.small, bgcolor=rowBg)
+            table.cell(tbl, 8,  r + 1, has ? str.tostring(e1, "0.00") : "-", text_color=has ? (e1 > 0.0 ? color.lime : color.red) : color.gray, text_size=size.small, bgcolor=rowBg)
+            table.cell(tbl, 9,  r + 1, has ? str.tostring(e2, "0.00") : "-", text_color=has ? (e2 > 0.0 ? color.lime : color.red) : color.gray, text_size=size.small, bgcolor=rowBg)
+            table.cell(tbl, 10, r + 1, has ? str.tostring(e3, "0.00") : "-", text_color=has ? (e3 > 0.0 ? color.lime : color.red) : color.gray, text_size=size.small, bgcolor=rowBg)
+
+//==============================================================================
+// 12. STRATEGY ORDERS (Strategy Tester) - one position at a time
+//==============================================================================
+// Entries fill at the next bar's open; stop and target are anchored on the signal
+// bar's close, as the indicator draws them. A signal on the side already held is
+// ignored; a signal on the opposite side reverses the position.
+// Stop on close: the order engine has no close-based stop, so a market exit is sent
+// and fills at the next open (more conservative than the statistics table).
+var float posStop = na
+var float posTp   = na
+
+if stopOnClose
+    if strategy.position_size > 0 and close < posStop
+        strategy.close("L", comment="stop (close)")
+    if strategy.position_size < 0 and close > posStop
+        strategy.close("S", comment="stop (close)")
+
+if strategy.position_size > 0
+    strategy.exit("XL", "L", stop=stopOnClose ? na : posStop, limit=posTp)
+if strategy.position_size < 0
+    strategy.exit("XS", "S", stop=stopOnClose ? na : posStop, limit=posTp)
+
+longTrigger  = allowLongs  and ((tradeWatch and watchLongSignal)  or (tradeEarly and earlyLongSignal)  or (tradeConfirmed and confirmedLongSignal))
+shortTrigger = allowShorts and ((tradeWatch and watchShortSignal) or (tradeEarly and earlyShortSignal) or (tradeConfirmed and confirmedShortSignal))
+
+if longTrigger and not shortTrigger and strategy.position_size <= 0 and not na(longStopCandidate)
+    posQty = math.min(strategy.equity * riskPerTrade / 100.0 / (close - longStopCandidate), strategy.equity * maxNotional / close)
+    posStop := longStopCandidate
+    posTp   := close + atr * exitTarget
+    strategy.entry("L", strategy.long, qty=posQty)
+    strategy.exit("XL", "L", stop=stopOnClose ? na : posStop, limit=posTp)
+
+if shortTrigger and not longTrigger and strategy.position_size >= 0 and not na(shortStopCandidate)
+    posQty = math.min(strategy.equity * riskPerTrade / 100.0 / (shortStopCandidate - close), strategy.equity * maxNotional / close)
+    posStop := shortStopCandidate
+    posTp   := close - atr * exitTarget
+    strategy.entry("S", strategy.short, qty=posQty)
+    strategy.exit("XS", "S", stop=stopOnClose ? na : posStop, limit=posTp)
+
+//==============================================================================
+// 13. SIGNAL MARKERS
+//==============================================================================
+plotshape(watchLongSignal,      title="WATCH L",     style=shape.triangleup,   location=location.belowbar, color=color.new(color.teal, 40),   size=size.tiny)
+plotshape(watchShortSignal,     title="WATCH S",     style=shape.triangledown, location=location.abovebar, color=color.new(color.red, 40),    size=size.tiny)
+plotshape(earlyLongSignal,      title="EARLY L",     style=shape.triangleup,   location=location.belowbar, color=color.lime,                  size=size.small)
+plotshape(earlyShortSignal,     title="EARLY S",     style=shape.triangledown, location=location.abovebar, color=color.new(color.red, 0),     size=size.small)
+plotshape(confirmedLongSignal,  title="CONFIRMED L", style=shape.diamond,      location=location.belowbar, color=color.new(color.green, 0),   size=size.small)
+plotshape(confirmedShortSignal, title="CONFIRMED S", style=shape.diamond,      location=location.abovebar, color=color.new(color.maroon, 0),  size=size.small)

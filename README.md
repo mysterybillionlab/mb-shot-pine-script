@@ -41,7 +41,8 @@ Shorts need +1 on every threshold, because BTC has upside drift and shorts get s
 ## Repository
 
 ```
-├── mb_shot_v1_1.pine        # indicator source
+├── mb_shot_v1_1.pine            # indicator source
+├── mb_shot_v1_1_strategy.pine   # strategy() version: signal statistics + Strategy Tester
 ├── assets/
 │   └── example-btc-8h.png   # example chart, BTCUSDT 8H
 ├── LICENSE
@@ -54,6 +55,25 @@ Shorts need +1 on every threshold, because BTC has upside drift and shorts get s
 2. Use it on **BTCUSDT 8H** with Daily Context TF = `D`.
 3. Alerts: create an alert, choose *MB SHOT*, and pick one of the WATCH / EARLY / CONFIRMED conditions.
 
+## Measuring the signals (strategy version)
+
+`mb_shot_v1_1_strategy.pine` reuses the indicator's signal code unchanged and adds two things. Add it to the same BTCUSDT 8H chart.
+
+**1. A statistics table.** Every signal opens an independent virtual trade at the signal bar's close, with the indicator's stop and 1 / 2 / 3 ATR targets. For each tier and side the table shows:
+
+| Column | Meaning |
+|---|---|
+| N / Open / Wide | resolved trades / still running / skipped because the stop is wider than the cap |
+| TP1 [95% CI] | share of trades that reached TP1 before the stop, with a Wilson 95% interval |
+| TP2, TP3, Stop | same for the other targets, and for the stop |
+| E[R] TP1 / TP2 / TP3 | average result in R (1R = distance to the stop) if the whole position exits at that target, net of costs |
+
+The **BASELINE** rows are virtual trades opened on a regular grid of bars with the same stop and targets. A tier is only worth something if it clearly beats its baseline. Also check N: a hit rate on 30 trades is compatible with a wide range of true values, which is what the interval shows.
+
+**2. Strategy Tester orders.** One position at a time, risk-based sizing (default 1% of equity per trade), one exit at the chosen TP, WATCH not traded by default. Entries fill at the next bar's open, so results are slightly more conservative than the table.
+
+Caveats: signals overlap in time, so trades are not independent; the thresholds were chosen by looking at BTC, so the first run is in-sample; costs and slippage are assumptions. Treat the output as a first measurement, not a proof of edge.
+
 ## Known limitations
 
 - Not yet backtested. The thresholds are design choices, not optimised values.
@@ -62,8 +82,8 @@ Shorts need +1 on every threshold, because BTC has upside drift and shorts get s
 
 ## Roadmap
 
-- `strategy()` version to measure hit rate per tier and per TP level
-- Replace fixed thresholds with measured statistics
+- Run `mb_shot_v1_1_strategy.pine` over the full history and record the results here (hit rate per tier and per TP, against the baseline)
+- Replace fixed thresholds with measured statistics, validated out of sample
 - Key-level module (previous week/month highs and lows, CME gaps) as an extra confluence factor
 
 ## Changelog
