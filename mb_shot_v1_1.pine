@@ -1,0 +1,375 @@
+//@version=5
+indicator("MB SHOT v1.1 - MTF Regime & Liquidity Scoring Engine", shorttitle="MB SHOT v1.1", overlay=true, max_labels_count=300)
+
+// MB SHOT v1.1
+// Changes vs v1.0: non-repainting daily context, fixed daily slope, removed
+// fake TP1 percentages, removed dead score terms, true two-bar reclaim,
+// CONFIRMED rebuilt as "scored setup + breakout within N bars",
+// trade levels close on stop / TP3 and are no longer silently overwritten.
+
+//==============================================================================
+// 1. INPUTS
+//==============================================================================
+groupTf = "Timeframes"
+dailyTf = input.timeframe("D", "Daily Context TF", group=groupTf)
+
+groupTrend  = "Structure / Trend"
+emaFastLen  = input.int(21, "EMA Fast", minval=1, group=groupTrend)
+emaSlowLen  = input.int(55, "EMA Slow", minval=1, group=groupTrend)
+dailyEmaLen = input.int(50, "Daily EMA Context", minval=1, group=groupTrend)
+swingLen    = input.int(5,  "Swing Lookback Length", minval=2, group=groupTrend)
+rangeLen    = input.int(20, "Range Lookback Length", minval=2, group=groupTrend)
+
+groupVol          = "Volatility / Risk"
+atrLen            = input.int(14,    "ATR Length", minval=1, group=groupVol)
+lateMoveATR       = input.float(2.0, "Late Move ATR (WATCH / EARLY)", step=0.1, group=groupVol)
+confirmLateATR    = input.float(3.0, "Late Move ATR (CONFIRMED)", step=0.1, group=groupVol)
+extremeBufferATR  = input.float(0.8, "Extreme Proximity Buffer (ATR)", step=0.1, group=groupVol)
+grabMinWickATR    = input.float(0.5, "Min Liquidity Sweep Wick (ATR)", step=0.1, group=groupVol)
+maxStopPct        = input.float(5.0, "Max Logical Stop %", minval=0.5, step=0.5, group=groupVol) / 100.0
+breakoutBufferATR = input.float(0.2, "Confirmed Breakout Buffer (ATR)", step=0.05, group=groupVol)
+stopOnClose       = input.bool(true, "Stop Triggers On Close (off = wick)", group=groupVol)
+
+groupRegime  = "Regime / No-Trade Filter"
+flatLookback = input.int(20,      "Flat Regime Lookback", minval=2, group=groupRegime)
+flatRangePct = input.float(0.025, "Flat Range % Threshold", step=0.001, group=groupRegime)
+midBandPct   = input.float(0.25,  "Middle Range No-Trade Zone %", step=0.05, group=groupRegime)
+
+groupScore         = "Scoring"
+watchThreshold     = input.int(3, "WATCH Min Score", minval=1, maxval=10, group=groupScore)
+earlyThreshold     = input.int(5, "EARLY Min Score", minval=1, maxval=10, group=groupScore)
+confirmedThreshold = input.int(5, "CONFIRMED Min Setup Score", minval=1, maxval=10, group=groupScore)
+confirmWindow      = input.int(6, "CONFIRMED Window (bars after setup)", minval=1, maxval=30, group=groupScore)
+shortExtraStrict   = input.int(1, "Short Extra Strictness", minval=0, maxval=3, group=groupScore)
+
+groupLabels    = "Display"
+showTrend      = input.bool(true,  "Show Trend Lines", group=groupLabels)
+showRange      = input.bool(false, "Show Range High/Low", group=groupLabels)
+showWatch      = input.bool(true,  "Show WATCH Labels", group=groupLabels)
+showEarly      = input.bool(true,  "Show EARLY Labels", group=groupLabels)
+showConfirmed  = input.bool(true,  "Show CONFIRMED Labels", group=groupLabels)
+showBg         = input.bool(true,  "Show Regime Background", group=groupLabels)
+showScoreMarks = input.bool(false, "Show Score Markers", group=groupLabels)
+showLevels     = input.bool(true,  "Show Stop / TP Levels", group=groupLabels)
+
+//==============================================================================
+// 2. VOLATILITY & MULTI-TIMEFRAME CONTEXT
+//==============================================================================
+atr = ta.atr(atrLen)
+
+emaFast    = ta.ema(close, emaFastLen)
+emaSlow    = ta.ema(close, emaSlowLen)
+trendSlope = emaFast - emaFast[1]
+
+// Daily context: only CLOSED daily bars ([1] + lookahead_on) -> no repainting.
+// Slope compares daily EMA with the previous DAILY value, not the previous 8H bar.
+f_dailyCtx() =>
+    e = ta.ema(close, dailyEmaLen)
+    [close[1], e[1], e[2]]
+
+[dailyClose, dailyEMA, dailyEMAPrev] = request.security(syminfo.tickerid, dailyTf, f_dailyCtx(), lookahead=barmerge.lookahead_on)
+
+dailySlopeUp   = dailyEMA > dailyEMAPrev
+dailySlopeDown = dailyEMA < dailyEMAPrev
+dailyBull      = dailyClose > dailyEMA and dailySlopeUp
+dailyBear      = dailyClose < dailyEMA and dailySlopeDown
+dailyNeutral   = not dailyBull and not dailyBear
+
+// Swing levels and range metrics
+lastSwingHigh = ta.highest(high, swingLen)[1]
+lastSwingLow  = ta.lowest(low, swingLen)[1]
+
+rangeHigh     = ta.highest(high, rangeLen)
+rangeLow      = ta.lowest(low, rangeLen)
+rangeWidthPct = (rangeHigh - rangeLow) / close
+rangeMid      = (rangeHigh + rangeLow) / 2.0
+
+recentHigh = ta.highest(high, flatLookback)
+recentLow  = ta.lowest(low, flatLookback)
+
+tooCloseToTop    = (recentHigh - close) <= atr * extremeBufferATR
+tooCloseToBottom = (close - recentLow)  <= atr * extremeBufferATR
+
+//==============================================================================
+// 3. REGIME CLASSIFICATION & NO-TRADE FILTER
+//==============================================================================
+ctxBull8H    = close > emaSlow and emaFast > emaSlow and trendSlope > 0
+ctxBear8H    = close < emaSlow and emaFast < emaSlow and trendSlope < 0
+ctxRange8H   = rangeWidthPct <= flatRangePct
+ctxNeutral8H = not ctxBull8H and not ctxBear8H and not ctxRange8H
+
+midBandHigh   = rangeMid + (rangeHigh - rangeLow) * midBandPct * 0.5
+midBandLow    = rangeMid - (rangeHigh - rangeLow) * midBandPct * 0.5
+inMiddleRange = close <= midBandHigh and close >= midBandLow
+noTradeZone   = ctxRange8H and inMiddleRange
+
+//==============================================================================
+// 4. LIQUIDITY EVENTS (GRABS, RECLAIMS, RETESTS)
+//==============================================================================
+lowerWick = math.min(open, close) - low
+upperWick = high - math.max(open, close)
+
+// Single-bar sweep: wick pierces swing liquidity, close back inside
+bullGrab = low < lastSwingLow   and lowerWick >= atr * grabMinWickATR and close > lastSwingLow
+bearGrab = high > lastSwingHigh and upperWick >= atr * grabMinWickATR and close < lastSwingHigh
+
+// Two-bar fakeout: previous bar CLOSED beyond the level, this bar closes back
+bullReclaim = close[1] < lastSwingLow[1]  and close > lastSwingLow[1]
+bearReject  = close[1] > lastSwingHigh[1] and close < lastSwingHigh[1]
+
+supportRetestHold    = low <= emaFast  and close > emaFast and close > open
+resistanceRetestHold = high >= emaFast and close < emaFast and close < open
+
+//==============================================================================
+// 5. LATE-ENTRY (FOMO) FILTER & RECOMPRESSION
+//==============================================================================
+moveFromLowATR  = (close - recentLow) / atr
+moveFromHighATR = (recentHigh - close) / atr
+
+recompression = rangeWidthPct < flatRangePct * 1.5
+
+lateLong      = moveFromLowATR  > lateMoveATR and not ctxRange8H
+lateShort     = moveFromHighATR > lateMoveATR and not ctxRange8H
+lateLongOk    = not lateLong  or recompression
+lateShortOk   = not lateShort or recompression
+
+lateLongConf    = moveFromLowATR  > confirmLateATR and not ctxRange8H
+lateShortConf   = moveFromHighATR > confirmLateATR and not ctxRange8H
+lateLongConfOk  = not lateLongConf  or recompression
+lateShortConfOk = not lateShortConf or recompression
+
+//==============================================================================
+// 6. SETUPS
+//==============================================================================
+bullEvent = bullGrab or bullReclaim
+bearEvent = bearGrab or bearReject
+
+longBase1 = ctxBull8H    and (supportRetestHold or bullEvent)
+longBase2 = ctxNeutral8H and bullEvent
+longBase3 = ctxRange8H   and bullEvent
+longSetup = not noTradeZone and not tooCloseToTop and (longBase1 or longBase2 or longBase3)
+
+shortBase1 = ctxBear8H    and (resistanceRetestHold or bearEvent)
+shortBase2 = ctxNeutral8H and bearEvent
+shortBase3 = ctxRange8H   and bearEvent
+shortSetup = not noTradeZone and not tooCloseToBottom and (shortBase1 or shortBase2 or shortBase3)
+
+bullMomentumTurn = close > close[1] and close > open
+bearMomentumTurn = close < close[1] and close < open
+
+longWatchRaw  = longSetup  and lateLongOk
+shortWatchRaw = shortSetup and lateShortOk
+longEarlyRaw  = longWatchRaw  and bullMomentumTurn
+shortEarlyRaw = shortWatchRaw and bearMomentumTurn
+
+//==============================================================================
+// 7. SCORE (filters already enforced above are NOT re-scored)
+//==============================================================================
+dailyLongWeight  = dailyBull ? 1 : dailyNeutral ? 0 : -1
+dailyShortWeight = dailyBear ? 1 : dailyNeutral ? 0 : -1
+
+bullBreakConfirm = close > (lastSwingHigh + atr * breakoutBufferATR)
+bearBreakConfirm = close < (lastSwingLow  - atr * breakoutBufferATR)
+
+longScore = 0
+longScore += ctxBull8H ? 2 : ctxNeutral8H ? 1 : 0
+longScore += dailyLongWeight
+longScore += bullGrab ? 2 : 0
+longScore += bullReclaim ? 1 : 0
+longScore += supportRetestHold ? 1 : 0
+longScore += recompression ? 1 : 0
+longScore += bullMomentumTurn ? 1 : 0
+longScore += bullBreakConfirm ? 1 : 0
+
+shortScore = 0
+shortScore += ctxBear8H ? 2 : ctxNeutral8H ? 1 : 0
+shortScore += dailyShortWeight
+shortScore += bearGrab ? 2 : 0
+shortScore += bearReject ? 1 : 0
+shortScore += resistanceRetestHold ? 1 : 0
+shortScore += recompression ? 1 : 0
+shortScore += bearMomentumTurn ? 1 : 0
+shortScore += bearBreakConfirm ? 1 : 0
+
+//==============================================================================
+// 8. WATCH / EARLY / CONFIRMED STATE MACHINE
+//==============================================================================
+watchLong  = longWatchRaw  and longScore  >= watchThreshold
+watchShort = shortWatchRaw and shortScore >= watchThreshold + shortExtraStrict
+earlyLong  = longEarlyRaw  and longScore  >= earlyThreshold
+earlyShort = shortEarlyRaw and shortScore >= earlyThreshold + shortExtraStrict
+
+// Remember the latest scored setup; it arms CONFIRMED for confirmWindow bars
+var int longSetupBar    = na
+var int longSetupScore  = na
+var int shortSetupBar   = na
+var int shortSetupScore = na
+
+longExpired  = not na(longSetupBar)  and bar_index - longSetupBar  > confirmWindow
+shortExpired = not na(shortSetupBar) and bar_index - shortSetupBar > confirmWindow
+if longExpired
+    longSetupBar   := na
+    longSetupScore := na
+if shortExpired
+    shortSetupBar   := na
+    shortSetupScore := na
+
+if watchLong or earlyLong
+    longSetupScore := na(longSetupScore) ? longScore : math.max(longSetupScore, longScore)
+    longSetupBar   := bar_index
+if watchShort or earlyShort
+    shortSetupScore := na(shortSetupScore) ? shortScore : math.max(shortSetupScore, shortScore)
+    shortSetupBar   := bar_index
+
+// CONFIRMED = armed setup + breakout. Not blocked by "too close to extreme"
+// (a breakout is near the extreme by definition), but still FOMO-filtered.
+longBreakout  = bullBreakConfirm and bullMomentumTurn and close > emaFast and not ctxBear8H and not noTradeZone and lateLongConfOk
+shortBreakout = bearBreakConfirm and bearMomentumTurn and close < emaFast and not ctxBull8H and not noTradeZone and lateShortConfOk
+
+longArmed  = not na(longSetupBar)  and longSetupScore  >= confirmedThreshold
+shortArmed = not na(shortSetupBar) and shortSetupScore >= confirmedThreshold + shortExtraStrict
+
+confirmedLong  = longArmed  and longBreakout
+confirmedShort = shortArmed and shortBreakout
+
+int longConfScore  = confirmedLong  ? longSetupScore  : na
+int shortConfScore = confirmedShort ? shortSetupScore : na
+
+// One CONFIRMED per setup
+if confirmedLong
+    longSetupBar   := na
+    longSetupScore := na
+if confirmedShort
+    shortSetupBar   := na
+    shortSetupScore := na
+
+watchLongSignal  = watchLong  and not watchLong[1]  and not earlyLong  and not confirmedLong
+watchShortSignal = watchShort and not watchShort[1] and not earlyShort and not confirmedShort
+earlyLongSignal  = earlyLong  and not earlyLong[1]  and not confirmedLong
+earlyShortSignal = earlyShort and not earlyShort[1] and not confirmedShort
+confirmedLongSignal  = confirmedLong
+confirmedShortSignal = confirmedShort
+
+//==============================================================================
+// 9. TRADE LEVELS (ATR targets, structural stop capped at maxStopPct)
+//==============================================================================
+var int   activeSide = 0
+var int   entryBar   = na
+var float entryPrice = na
+var float stopPrice  = na
+var float tp1        = na
+var float tp2        = na
+var float tp3        = na
+
+calcLongStop() =>
+    baseStop = math.min(lastSwingLow, emaFast)
+    riskPct  = (close - baseStop) / close
+    riskPct > 0 and riskPct <= maxStopPct ? baseStop : na
+
+calcShortStop() =>
+    baseStop = math.max(lastSwingHigh, emaFast)
+    riskPct  = (baseStop - close) / close
+    riskPct > 0 and riskPct <= maxStopPct ? baseStop : na
+
+longStopCandidate  = calcLongStop()
+shortStopCandidate = calcShortStop()
+
+longEntrySignal  = earlyLongSignal  or confirmedLongSignal
+shortEntrySignal = earlyShortSignal or confirmedShortSignal
+
+longStopTooWide  = longEntrySignal  and na(longStopCandidate)
+shortStopTooWide = shortEntrySignal and na(shortStopCandidate)
+
+// Exits first (only from the bar after entry)
+tradeLive = activeSide != 0 and bar_index > entryBar
+if tradeLive and activeSide == 1
+    longStopHit = stopOnClose ? close < stopPrice : low <= stopPrice
+    if longStopHit or high >= tp3
+        activeSide := 0
+if tradeLive and activeSide == -1
+    shortStopHit = stopOnClose ? close > stopPrice : high >= stopPrice
+    if shortStopHit or low <= tp3
+        activeSide := 0
+
+// Entries: never overwrite an open trade on the same side; opposite side flips
+if longEntrySignal and activeSide != 1 and not na(longStopCandidate)
+    activeSide := 1
+    entryBar   := bar_index
+    entryPrice := close
+    stopPrice  := longStopCandidate
+    tp1        := close + atr * 1.0
+    tp2        := close + atr * 2.0
+    tp3        := close + atr * 3.0
+
+if shortEntrySignal and activeSide != -1 and not na(shortStopCandidate)
+    activeSide := -1
+    entryBar   := bar_index
+    entryPrice := close
+    stopPrice  := shortStopCandidate
+    tp1        := close - atr * 1.0
+    tp2        := close - atr * 2.0
+    tp3        := close - atr * 3.0
+
+if activeSide == 0
+    entryBar   := na
+    entryPrice := na
+    stopPrice  := na
+    tp1        := na
+    tp2        := na
+    tp3        := na
+
+//==============================================================================
+// 10. DISPLAY
+//==============================================================================
+plot(showTrend and ctxBull8H ? emaFast : na, "Bull Trend", color=color.aqua, linewidth=2, style=plot.style_linebr)
+plot(showTrend and ctxBear8H ? emaFast : na, "Bear Trend", color=color.red,  linewidth=2, style=plot.style_linebr)
+
+plot(showRange ? rangeHigh : na, "Range High", color=color.new(color.white, 60))
+plot(showRange ? rangeLow  : na, "Range Low",  color=color.new(color.white, 60))
+
+showTrade = showLevels and activeSide != 0
+plot(showTrade ? stopPrice : na, "Stop", color=color.gray,               style=plot.style_linebr, linewidth=2)
+plot(showTrade ? tp1       : na, "TP1",  color=color.new(color.teal, 0),  style=plot.style_linebr)
+plot(showTrade ? tp2       : na, "TP2",  color=color.new(color.teal, 20), style=plot.style_linebr)
+plot(showTrade ? tp3       : na, "TP3",  color=color.new(color.teal, 40), style=plot.style_linebr)
+
+color regimeCol = na
+if ctxBull8H
+    regimeCol := color.new(color.teal, 90)
+else if ctxBear8H
+    regimeCol := color.new(color.red, 90)
+else if ctxRange8H
+    regimeCol := color.new(color.orange, 92)
+bgcolor(showBg ? regimeCol : na)
+
+wideTxt      = "\nstop > " + str.tostring(maxStopPct * 100) + "%"
+longWideTxt  = longStopTooWide  ? wideTxt : ""
+shortWideTxt = shortStopTooWide ? wideTxt : ""
+
+if showWatch and watchLongSignal
+    label.new(bar_index, low,  "WATCH L " + str.tostring(longScore),  style=label.style_label_up,   color=color.new(color.teal, 40), textcolor=color.white, size=size.tiny)
+if showWatch and watchShortSignal
+    label.new(bar_index, high, "WATCH S " + str.tostring(shortScore), style=label.style_label_down, color=color.new(color.red, 40),  textcolor=color.white, size=size.tiny)
+
+if showEarly and earlyLongSignal
+    label.new(bar_index, low,  "EARLY LONG\nscore " + str.tostring(longScore) + longWideTxt,   style=label.style_label_up,   color=color.lime,                textcolor=color.black, size=size.small)
+if showEarly and earlyShortSignal
+    label.new(bar_index, high, "EARLY SHORT\nscore " + str.tostring(shortScore) + shortWideTxt, style=label.style_label_down, color=color.new(color.red, 0), textcolor=color.white, size=size.small)
+
+if showConfirmed and confirmedLongSignal
+    label.new(bar_index, low,  "CONFIRMED LONG\nsetup " + str.tostring(longConfScore) + longWideTxt,   style=label.style_label_up,   color=color.new(color.green, 0),  textcolor=color.white, size=size.small)
+if showConfirmed and confirmedShortSignal
+    label.new(bar_index, high, "CONFIRMED SHORT\nsetup " + str.tostring(shortConfScore) + shortWideTxt, style=label.style_label_down, color=color.new(color.maroon, 0), textcolor=color.white, size=size.small)
+
+plotshape(showScoreMarks and longScore  >= earlyThreshold,                    title="Long Score OK",  style=shape.circle, location=location.belowbar, size=size.tiny, color=color.green)
+plotshape(showScoreMarks and shortScore >= earlyThreshold + shortExtraStrict, title="Short Score OK", style=shape.circle, location=location.abovebar, size=size.tiny, color=color.red)
+
+//==============================================================================
+// 11. ALERTS
+//==============================================================================
+alertcondition(watchLongSignal,      "WATCH LONG",      "MB SHOT: WATCH LONG")
+alertcondition(watchShortSignal,     "WATCH SHORT",     "MB SHOT: WATCH SHORT")
+alertcondition(earlyLongSignal,      "EARLY LONG",      "MB SHOT: EARLY LONG")
+alertcondition(earlyShortSignal,     "EARLY SHORT",     "MB SHOT: EARLY SHORT")
+alertcondition(confirmedLongSignal,  "CONFIRMED LONG",  "MB SHOT: CONFIRMED LONG")
+alertcondition(confirmedShortSignal, "CONFIRMED SHORT", "MB SHOT: CONFIRMED SHORT")

@@ -1,61 +1,84 @@
-# Multi-Timeframe Regime & Liquidity Scoring Engine (Pine Script v5)
+# MB SHOT — MTF Regime & Liquidity Scoring Engine (Pine Script v5)
 
-A modular quantitative indicator built in **Pine Script v5** for TradingView, inspired by the multi-timeframe structural framework of **GGShot**. It combines regime classification, ATR-normalized liquidity sweep detection, volatility recompression filtering, and a composite additive scoring model.
+A TradingView indicator for **BTCUSDT on 8H** (with Daily context). It looks for liquidity sweeps and fakeout reclaims in the context of the 8H trend, gives each setup an additive score, and labels it in three tiers: **WATCH → EARLY → CONFIRMED**.
 
-Primarily calibrated for **Bitcoin (`BTCUSDT`)** on higher timeframes (**> 4H**, ideally **8H** with Daily context), the model also generalizes effectively to macro-driven assets exhibiting comparable liquidity-sweep and trend-persistence dynamics, such as **Gold (`XAUUSD`)**.
+Conceptually inspired by the multi-timeframe approach of GG Shot. The logic and code here are original.
 
-![Signal Overview](assets/chart_overview.png)
+![MB SHOT on BTCUSDT 8H](assets/example-btc-8h.png)
 
----
-
-## 1. Architecture & Signal Pipeline
-
-Rather than relying on single-indicator crossovers, the engine evaluates market state across four sequential stages:
-
-1. **Multi-Timeframe Regime Classification**
-   * **Intraday Structure:** Classifies bars into *Bullish*, *Bearish*, *Compressed Range*, or *Neutral* regimes using dual exponential moving averages (`EMA 21 / 55`), EMA slope polarity, and normalized rolling range width (`(High_N - Low_N) / Close`).
-   * **Macro Alignment:** Queries higher-timeframe daily structure (`request.security` with default non-repainting `lookahead_off`) to weight directional alignment (`+1 / 0 / -1`).
-   * **No-Trade Zone Suppression:** Automatically disables entries inside the central band (`midBandPct`) of low-volatility ranges to avoid mean-reverting chop.
-
-2. **Microstructure & Liquidity Sweep Detection**
-   * Detects stop-run wicks (`bullGrab` / `bearGrab`) piercing prior rolling swing extremes (`swingLen`) and closing back inside structure, requiring a minimum rejection wick scaled to Average True Range (`>= 0.5 * ATR`).
-   * Tracks structural level reclaims (`bullReclaim` / `bearReject`) and dynamic EMA support/resistance holds.
-
-3. **Impulse Exhaustion & Volatility Recompression Filter**
-   * Measures price extension from recent extremes in units of ATR (`moveFromLowATR`, `moveFromHighATR`).
-   * Penalizes extended late entries (`> 2.0 * ATR`) unless local range width contracts below `1.5 * flatRangePct` (*volatility recompression*).
-
-4. **Asymmetric Composite Scoring & State-Machine Output**
-   * Aggregates weighted structural, volatility, and momentum features into discrete `longScore` and `shortScore` metrics.
-   * Applies an asymmetric threshold penalty (`shortExtraStrict = +1`) on short setups to account for positive drift and upside squeeze asymmetry in macro/crypto trend assets.
-   * Emits deduplicated three-tier signals (`WATCH` → `EARLY` → `CONFIRMED`) paired with ATR-bounded stop-loss caps (`maxStopPct`) and `1x / 2x / 3x ATR` profit targets.
+> **Status: research project.** No performance statistics have been measured yet. The score is a ranking of confluence, **not a probability**. Signals are meant to be validated with discretionary context (order flow, liquidity, VWAP) before any trade.
 
 ---
 
-## 2. Repository Structure
+## How it works
 
-    pine-script-quant-indicators/
-    ├── indicators/
-    │   └── mtf_regime_liquidity_scorer.pine   # Main Pine Script v5 source code
-    ├── assets/
-    │   └── chart_overview.png                 # Example chart output on BTC/USDT (8H)
-    └── README.md
+**1. Regime (8H).** Each bar is classified as *Bull* (close and EMA 21 above EMA 55, EMA 21 rising), *Bear* (mirror), *Range* (20-bar range under 2.5% of price) or *Neutral*. Entries are blocked in the middle band of a range.
+
+**2. Daily context.** Daily close vs. daily EMA 50 and its slope, read from **closed daily bars only** (`close[1]` + `lookahead_on`), so it does not repaint. It adds +1 / 0 / −1 to the score. It is weighted into the score, never used as a hard block.
+
+**3. Liquidity events.**
+- *Grab*: a wick through the prior 5-bar swing high or low (at least 0.5 ATR) with a close back inside.
+- *Reclaim / Reject*: a two-bar fakeout, where the previous bar closed beyond the swing level and this bar closes back.
+- *Retest hold*: the EMA 21 is tested and holds, in trend direction.
+
+**4. Anti-FOMO filter.** Setups more than 2 ATR away from the 20-bar extreme are rejected unless the range has recompressed. Setups too close to the extreme they would be chasing are also rejected.
+
+**5. Score.** Regime (+2/+1), daily (+1/0/−1), grab (+2), reclaim, retest, recompression, momentum and breakout (+1 each). Filters that already block a signal are not scored a second time.
+
+**6. Tiers.**
+| Tier | Condition |
+|---|---|
+| WATCH | Valid setup, score ≥ 3 |
+| EARLY | WATCH + momentum bar, score ≥ 5 |
+| CONFIRMED | A WATCH/EARLY scoring ≥ 5 within the last 6 bars, then a close above the swing high + 0.2 ATR, above EMA 21 |
+
+Shorts need +1 on every threshold, because BTC has upside drift and shorts get squeezed.
+
+**7. Trade levels.** Stop at the structural swing / EMA 21. The signal is skipped if this stop is more than 5% away, and the label shows `stop > 5%`. Targets are at 1 / 2 / 3 ATR. The trade closes on the stop (on close by default) or at TP3.
 
 ---
 
-## 3. Target Markets & Usage (TradingView)
+## Repository
 
-* **Primary Calibration:** `BTCUSDT` on **8H / 12H** timeframes (with `Daily Context TF = D`).
-* **Secondary Compatible Assets:** `XAUUSD` (Gold) and high-liquidity macro/crypto pairs with similar volatility clustering and stop-hunt mechanics.
+```
+├── mb_shot_v1_1.pine        # indicator source
+├── assets/
+│   └── example-btc-8h.png   # example chart, BTCUSDT 8H
+├── LICENSE
+└── README.md
+```
 
-**Installation:**
-1. Open **TradingView** and navigate to the **Pine Editor** tab at the bottom of the screen.
-2. Paste the contents of `indicators/mtf_regime_liquidity_scorer.pine` and click **Add to chart**.
-3. Configure native webhook or push notifications via TradingView's **Alert** panel using the built-in `alertcondition` triggers (`WATCH`, `EARLY`, `CONFIRMED`).
+## Usage
 
----
+1. TradingView → **Pine Editor** → paste `mb_shot_v1_1.pine` → **Add to chart**.
+2. Use it on **BTCUSDT 8H** with Daily Context TF = `D`.
+3. Alerts: create an alert, choose *MB SHOT*, and pick one of the WATCH / EARLY / CONFIRMED conditions.
 
-## 4. Acknowledgments & Disclaimer
+## Known limitations
 
-* **Inspiration:** Conceptual regime and multi-timeframe trigger structure inspired by **GGShot**.
-* **Disclaimer:** This repository is published for quantitative research and educational purposes only and does not constitute financial or investment advice.
+- Not yet backtested. The thresholds are design choices, not optimised values.
+- Calibrated only on BTC. Other assets (e.g. gold) are more mean-reverting and would need retuning.
+- 8H/Daily only. On lower timeframes it is noisy.
+
+## Roadmap
+
+- `strategy()` version to measure hit rate per tier and per TP level
+- Replace fixed thresholds with measured statistics
+- Key-level module (previous week/month highs and lows, CME gaps) as an extra confluence factor
+
+## Changelog
+
+**v1.1**
+- Daily context now non-repainting, and its slope is measured daily-to-daily (it previously compared 8H bars, so it was flat on 2 of every 3 bars)
+- Removed "TP1 %" labels, which were not measured probabilities
+- Removed score terms that were constant for every signal
+- Reclaim redefined as a true two-bar fakeout
+- CONFIRMED rebuilt as "armed setup + breakout", because the old logic almost never fired
+- Trade levels close at the stop or TP3, and a new signal no longer overwrites an open trade
+- Gaps in the trend lines are no longer bridged, and the labels are smaller
+
+**v1.0**: initial release.
+
+## Disclaimer
+
+Educational and research use only. Not financial advice.
